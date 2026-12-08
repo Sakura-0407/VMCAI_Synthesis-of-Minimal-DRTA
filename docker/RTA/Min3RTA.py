@@ -180,7 +180,6 @@ class RegionTreeNode:
         """Replace last child node with new target node"""
         if not self.has_children():
             return
-        new_target_node.is_merged = True
         old_target_node = self.children[-1]       
         # Update transition dictionary
         for (symbol, region), target_node in list(self.transitions.items()):
@@ -265,9 +264,17 @@ class Min3RTA:
     
     def get_real_node_id(self, node_id):
         """Get real ID of node (considering equivalent nodes)"""
-        if node_id in self.register and self.register[node_id] != node_id:
-            return self.register[node_id]
-        return node_id
+        path, seen = [], set()
+        current = node_id
+        while current in self.register and self.register[current] != current:
+            if current in seen:
+                raise ValueError("Cycle in node aliases")
+            seen.add(current)
+            path.append(current)
+            current = self.register[current]
+        for previous in path:
+            self.register[previous] = current
+        return current
     
     def get_real_node(self, node):
         """Get real node object (considering equivalent nodes)"""
@@ -385,6 +392,10 @@ class Min3RTA:
         if child_node is None:
             visited.remove(state_id)
             return
+        real_child = self.get_real_node(child_node)
+        if real_child.id != child_node.id:
+            node.replace_last_child(real_child, self)
+            child_node = real_child
         
         # If child node has its own children, recursively process
         if child_node.has_children():
@@ -394,25 +405,26 @@ class Min3RTA:
         # Check for registered equivalent nodes
         registered_id = None
         for reg_id in self.register:
+            # Aliases are not independent representatives. Merging a live
+            # representative into its own alias would create a register cycle.
+            if self.get_real_node_id(reg_id) != reg_id:
+                continue
             if child_node.is_equivalent_to(self.nodes[reg_id], self):
                 registered_id = reg_id
                 break
         
         if registered_id is not None:
-            # If equivalent node found, replace last child node
-            node.replace_last_child(self.nodes[registered_id], self)
-            
-            # Update register
-            self.register[child_node.id] = registered_id
-            
-            # Important improvement: merge all transitions of the merged node to the target node
+            if registered_id == child_node.id:
+                visited.remove(state_id)
+                return
+            # Commit aliases and merged flags only after a successful merge.
             merge_success = self._merge_node_transitions(child_node, self.nodes[registered_id])
-            if not merge_success:
-                # If merge failed due to state conflict, revert the registration
-                print(f"Reverting merge due to state conflict. Node {child_node.id} will not be merged.")
-                del self.register[child_node.id]
-                # Restore the original child
-                node.replace_last_child(child_node, self)
+            if merge_success:
+                node.replace_last_child(self.nodes[registered_id], self)
+                self.register[child_node.id] = registered_id
+                self.nodes[registered_id].is_merged = True
+            else:
+                self.register[child_node.id] = child_node.id
         else:
             # Otherwise, register current node as representative
             self.register[child_node.id] = child_node.id
@@ -463,6 +475,7 @@ class Min3RTA:
                 # Ensure target node is added to children list
                 if real_next_node not in target_node.children:
                     target_node.children.append(real_next_node)
+        return True
     
     def build_from_samples(self, positive_samples, negative_samples):
         """Build minimized automaton from sample set"""
@@ -483,11 +496,13 @@ class Min3RTA:
         all_samples = [(sample, SampleType.ACCEPT) for sample in positive_samples]
         all_samples.extend([(sample, SampleType.REJECT) for sample in negative_samples])
         
-        # Sort samples by dictionary order
-        # Note: Dictionary order comparison for samples is element-wise comparison (symbol, time) pairs
-        all_samples.sort(key=lambda x: tuple((symbol, time) for symbol, time in x[0]))
+        # The incremental builder shares prefixes by integer time regions.
+        # Raw float order can insert a regional prefix after its extension and
+        # relabel a node that has already been registered and shared.
+        from Compatibility3RTA import region_of
+        all_samples.sort(key=lambda x: tuple((symbol, region_of(time)) for symbol, time in x[0]))
         
-        print("Samples sorted by dictionary order:")
+        print("Samples sorted by regional dictionary order:")
         for sample, sample_type in all_samples:
             type_str = "Positive" if sample_type == SampleType.ACCEPT else "Negative"
             print(f"  {type_str}: {sample}")
@@ -699,132 +714,12 @@ class TDRTA:
         if min_3rta is not None and hasattr(min_3rta, 'register'):
             for node_id, node in min_3rta.nodes.items():
                 if node.is_merged:
-                    self.registered_nodes.append(node_id)
+                    representative = min_3rta.get_real_node_id(node_id)
+                    if representative in self.nodes and representative not in self.registered_nodes:
+                        self.registered_nodes.append(representative)
             print(self.registered_nodes)
             print(self.accepting)
             print(self.rejecting)
-
-def _sample_reaches_node(min_3rta, sample, target_node_id):
-    """Check if a sample reaches a specific node"""
-    try:
-        current_node_id = min_3rta.root
-        for symbol, time_val in sample:
-            current_node = min_3rta.nodes[current_node_id]
-            found_transition = False
-            for (s, region), target_node in current_node.transitions.items():
-                if s == symbol and region.contains(time_val):
-                    current_node_id = target_node.id
-                    found_transition = True
-                    break
-            if not found_transition:
-                return False
-        return current_node_id == target_node_id
-    except Exception:
-        return False
-
-def _resolve_conflict_by_time_patterns(positive_samples, negative_samples):
-    """
-    Resolve conflicts based on time patterns in samples
-    
-    Strategy: If positive samples have significantly larger second time values,
-    prioritize accepting state (longer delays indicate success).
-    Otherwise, prioritize rejecting state.
-    """
-    if not positive_samples and not negative_samples:
-        return 'rejecting'  # Default to rejecting if no samples
-    
-    if not positive_samples:
-        return 'rejecting'
-    if not negative_samples:
-        return 'accepting'
-    
-    # Analyze second time values for length-2 samples
-    pos_second_times = []
-    neg_second_times = []
-    
-    for sample in positive_samples:
-        if len(sample) == 2:
-            pos_second_times.append(sample[1][1])
-    
-    for sample in negative_samples:
-        if len(sample) == 2:
-            neg_second_times.append(sample[1][1])
-    
-    if not pos_second_times or not neg_second_times:
-        # Fallback to majority vote
-        return 'accepting' if len(positive_samples) >= len(negative_samples) else 'rejecting'
-    
-    # Calculate averages
-    pos_avg = sum(pos_second_times) / len(pos_second_times)
-    neg_avg = sum(neg_second_times) / len(neg_second_times)
-    
-    # If positive samples have significantly larger second time values, prioritize accepting
-    # This indicates that longer delays are associated with success
-    if pos_avg > neg_avg * 1.5:  # 50% larger threshold
-        return 'accepting'
-    else:
-        return 'rejecting'
-
-def _sample_reaches_node(min_3rta, sample, target_node_id):
-    """Check if a sample reaches a specific node"""
-    try:
-        current_node_id = min_3rta.root
-        for symbol, time_val in sample:
-            current_node = min_3rta.nodes[current_node_id]
-            found_transition = False
-            for (s, region), target_node in current_node.transitions.items():
-                if s == symbol and region.contains(time_val):
-                    current_node_id = target_node.id
-                    found_transition = True
-                    break
-            if not found_transition:
-                return False
-        return current_node_id == target_node_id
-    except Exception:
-        return False
-
-def _resolve_conflict_by_time_patterns(positive_samples, negative_samples):
-    """
-    Resolve conflicts based on time patterns in samples
-    
-    Strategy: If positive samples have significantly larger second time values,
-    prioritize accepting state (longer delays indicate success).
-    Otherwise, prioritize rejecting state.
-    """
-    if not positive_samples and not negative_samples:
-        return 'rejecting'  # Default to rejecting if no samples
-    
-    if not positive_samples:
-        return 'rejecting'
-    if not negative_samples:
-        return 'accepting'
-    
-    # Analyze second time values for length-2 samples
-    pos_second_times = []
-    neg_second_times = []
-    
-    for sample in positive_samples:
-        if len(sample) == 2:
-            pos_second_times.append(sample[1][1])
-    
-    for sample in negative_samples:
-        if len(sample) == 2:
-            neg_second_times.append(sample[1][1])
-    
-    if not pos_second_times or not neg_second_times:
-        # Fallback to majority vote
-        return 'accepting' if len(positive_samples) >= len(negative_samples) else 'rejecting'
-    
-    # Calculate averages
-    pos_avg = sum(pos_second_times) / len(pos_second_times)
-    neg_avg = sum(neg_second_times) / len(neg_second_times)
-    
-    # If positive samples have significantly larger second time values, prioritize accepting
-    # This indicates that longer delays are associated with success
-    if pos_avg > neg_avg * 1.5:  # 50% larger threshold
-        return 'accepting'
-    else:
-        return 'rejecting'
 
 def convert_to_3DRTA(min_3rta):
     """
@@ -902,74 +797,12 @@ def convert_to_3DRTA(min_3rta):
                 tree.nodes[real_target_id]['regions'].append(region_str)
                 tree.nodes[real_target_id]['from_nodes'].append(real_source_id)
     
-    # Resolve conflicts between accepting and rejecting states
+    # Noisy or contradictory labels require explicit handling by the caller.
+    # Never discard a sample's label through a timing/majority heuristic.
     conflicts = accepting & rejecting
     if conflicts:
-        print(f"Found {len(conflicts)} conflicting nodes: {conflicts}")
-        
-        # Get positive and negative samples for analysis
-        positive_samples = getattr(min_3rta, 'positive_samples', [])
-        negative_samples = getattr(min_3rta, 'negative_samples', [])
-        
-        for conflict_node in conflicts:
-            # Analyze samples reaching this node
-            positive_reaching = []
-            negative_reaching = []
-            
-            # Check positive samples
-            for i, sample in enumerate(positive_samples):
-                if _sample_reaches_node(min_3rta, sample, conflict_node):
-                    positive_reaching.append(sample)
-            
-            # Check negative samples  
-            for i, sample in enumerate(negative_samples):
-                if _sample_reaches_node(min_3rta, sample, conflict_node):
-                    negative_reaching.append(sample)
-            
-            # Apply time-based conflict resolution
-            resolution = _resolve_conflict_by_time_patterns(positive_reaching, negative_reaching)
-            
-            if resolution == 'accepting':
-                rejecting.discard(conflict_node)
-                print(f"Resolved conflict for node {conflict_node}: prioritizing accepting state (time-based analysis)")
-            else:
-                accepting.discard(conflict_node)
-                print(f"Resolved conflict for node {conflict_node}: prioritizing rejecting state (time-based analysis)")
-    
-    # Resolve conflicts between accepting and rejecting states
-    conflicts = accepting & rejecting
-    if conflicts:
-        print(f"Found {len(conflicts)} conflicting nodes: {conflicts}")
-        
-        # Get positive and negative samples for analysis
-        positive_samples = getattr(min_3rta, 'positive_samples', [])
-        negative_samples = getattr(min_3rta, 'negative_samples', [])
-        
-        for conflict_node in conflicts:
-            # Analyze samples reaching this node
-            positive_reaching = []
-            negative_reaching = []
-            
-            # Check positive samples
-            for i, sample in enumerate(positive_samples):
-                if _sample_reaches_node(min_3rta, sample, conflict_node):
-                    positive_reaching.append(sample)
-            
-            # Check negative samples  
-            for i, sample in enumerate(negative_samples):
-                if _sample_reaches_node(min_3rta, sample, conflict_node):
-                    negative_reaching.append(sample)
-            
-            # Apply time-based conflict resolution
-            resolution = _resolve_conflict_by_time_patterns(positive_reaching, negative_reaching)
-            
-            if resolution == 'accepting':
-                rejecting.discard(conflict_node)
-                print(f"Resolved conflict for node {conflict_node}: prioritizing accepting state (time-based analysis)")
-            else:
-                accepting.discard(conflict_node)
-                print(f"Resolved conflict for node {conflict_node}: prioritizing rejecting state (time-based analysis)")
-    
+        raise ValueError(f"Contradictory accepting/rejecting labels at nodes {sorted(conflicts)}")
+
     # Create and return APTA object
     return TDRTA(
         tree=tree,
@@ -982,8 +815,13 @@ def convert_to_3DRTA(min_3rta):
         min_3rta=min_3rta  # Pass min_3rta to collect merged nodes
     )
 
-def build_min_3rta(positive_samples, negative_samples):
-    """Build and return minimized 3RTA and corresponding 3DRTA"""
+def build_min_3rta(positive_samples, negative_samples, merge_mode="original", merge_order="forward", seed=0, validate=True):
+    """Build a 3DRTA using original, exact, or sample-compatible merging."""
+    from Compatibility3RTA import build_tapta, build_aggressive_3rta
+    if merge_mode != "original":
+        return build_aggressive_3rta(positive_samples, negative_samples, merge_mode, merge_order, seed)
+    # Validate region-word consistency before the original incremental builder.
+    build_tapta(positive_samples, negative_samples, validate=validate)
     min_3rta = Min3RTA()
     min_3rta.build_from_samples(positive_samples, negative_samples)
     

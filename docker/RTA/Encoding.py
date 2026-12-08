@@ -4,7 +4,9 @@ from Min3RTA import TDRTA
 from typing import List, Any, Dict, Set, Tuple
 
 class Encoding:
-    def __init__(self, min3drta:TDRTA, sizes, sym_mode="bfs", extra_clauses=None, positive_samples=None):
+    def __init__(self, min3drta:TDRTA, sizes, sym_mode="bfs", extra_clauses=None, positive_samples=None,
+                 node_color_mode="registered", initial_acceptance=None, timeout_ms=None,
+                 encoding_mode="quotient", negative_samples=None, graph_search_policy="none"):
         """
         Initialize encoder
         
@@ -13,16 +15,53 @@ class Encoding:
         sizes: Dictionary containing size information (color count, node count, etc.)
         sym_mode: Symmetry mode
         extra_clauses: Additional constraints
-        positive_samples: List of positive samples (used for color 0 accepting constraint)
+        positive_samples: Retained for API compatibility; endpoint labels encode samples
+        node_color_mode: registered permits color sets for merged nodes; onehot forces a single color
+        initial_acceptance: Optional explicit requirement, never inferred from positive samples
+        timeout_ms: Optional per-query solver timeout
+        encoding_mode: quotient uses the legacy graph encoder; graph directly
+            encodes integer atomic-region graph labels and edges; prefix uses
+            retained original sample prefixes independently of their groups;
+            edge enables selected colors per graph edge and refines graph paths;
+            graph_path uses bounded binary targets and deterministic graph walks
+        graph_search_policy: Optional graph-path search cuts. "witness_anchor"
+            adds witnessed distinctness and removes equivalent state numberings.
+            "none" retains the current baseline; other policies are research trials.
         """
         self.min3drta = min3drta  # Store TDRTA instance
         self.sizes = sizes  # Store size parameters
         self.sym_mode = sym_mode  # Store symmetry mode
         self.extra_clauses = extra_clauses  # Store additional constraints
         self.positive_samples = positive_samples  # Store positive samples
+        self.negative_samples = negative_samples
+        metadata = getattr(min3drta, "merge_metadata", {})
+        self.eliminate_unknown_colors = (metadata.get("construction") == "onthefly"
+            and (metadata.get("mode") == "compatible" or
+                 (metadata.get("mode") == "unknown" and encoding_mode == "graph_path"))
+            and encoding_mode in {"prefix", "graph_path"}
+            and (encoding_mode == "prefix" or node_color_mode == "registered"))
+        self.timeout_ms = timeout_ms
+        if node_color_mode not in {"registered", "onehot"}:
+            raise ValueError("node_color_mode must be registered or onehot")
+        if set(min3drta.accepting) & set(min3drta.rejecting):
+            raise ValueError("A node cannot be both accepting and rejecting")
+        self.node_color_mode = node_color_mode
+        self.initial_acceptance = initial_acceptance
+        if encoding_mode not in {"quotient", "prefix", "graph", "edge", "graph_path"}:
+            raise ValueError("encoding_mode must be quotient, prefix, graph, edge or graph_path")
+        if not isinstance(sizes, int) or sizes < 1:
+            raise ValueError("State count must be a positive integer")
+        self.encoding_mode = encoding_mode
+        from GraphSearchConstraints import POLICIES
+        if graph_search_policy not in POLICIES:
+            raise ValueError(f"Unknown graph search policy: {graph_search_policy}")
+        self.graph_search_policy = graph_search_policy
         
-        # Use Z3 Solver
+        # Keep the same backend in the constraint-only comparison. The outer
+        # synthesis loop, rather than an Optimize objective, minimizes states.
         self.solver = z3.Optimize()
+        if timeout_ms is not None:
+            self.solver.set(timeout=timeout_ms)
         # Store all generated variables
         self.variables = {}
         # Get color count from sizes
@@ -89,6 +128,8 @@ class Encoding:
         Returns:
         Corresponding variable ID
         """
+        if node in getattr(self, "eliminated_unknown_nodes", ()):
+            return BoolVal(True)
         var_name = f"node_{node}_color_{color}"
         if var_name not in self.variables:
             self.variables[var_name] = Bool(var_name)
@@ -108,16 +149,29 @@ class Encoding:
         Returns:
         Corresponding variable ID
         """
+        if hasattr(self, "transition_targets"):
+            # A row is one bounded target, so equality is a relation view, not
+            # another decision variable or a cached Boolean expression.
+            return self.transition_targets[token, str(region), color1] == color2
         # Variable name includes time region information
         var_name = f"trans_{token}_{region}_{color1}_{color2}"
         if var_name not in self.variables:
             self.variables[var_name] = Bool(var_name)
         return self.variables[var_name]
+
+    def color_prefix(self, prefix: int, color: int):
+        """One output state per original sample prefix, independent of its group."""
+        name = f"prefix_{prefix}_color_{color}"
+        if name not in self.variables:
+            self.variables[name] = Bool(name)
+        return self.variables[name]
     
     def generate_onehot_color_clauses(self):
         """
         Generate OneHot encoding color constraints
-        Ensure each node has at least one color and at most one color
+        Each node has at least one color. Initial color is fixed to zero.
+        Unmerged nodes have at most one color. Registered mode allows merged
+        nodes to represent several output states; onehot disables this feature.
         
         Returns:
         Z3 constraint list containing OneHot constraints
@@ -125,9 +179,9 @@ class Encoding:
         # Use SMT solver to add constraints
         for n in self.node_list:
             # Force initial node (node 0) to use color 0
-            if n == 0:
-                constraint = self.color_node(0, 0)
-                self.add_hard_constraint(constraint, f"Node 0 must use color 0")
+            if n == self.min3drta.root:
+                constraint = self.color_node(n, 0)
+                self.add_hard_constraint(constraint, f"Initial node {n} must use color 0")
             else:
                 # Other nodes have at least one color
                 # Create boolean variables for nodes
@@ -138,7 +192,7 @@ class Encoding:
                 self.add_hard_constraint(constraint, f"Node {n} has at least one color")
             
             # Each node has at most one color - this is a hard constraint
-            if n not in self.min3drta.registered_nodes:  # Skip ignored rejection nodes
+            if self.node_color_mode == "onehot" or n not in self.min3drta.registered_nodes:
                 for i in range(self.n_colors):
                     for j in range(i + 1, self.n_colors):  # i < j
                         # Two variables cannot both be true
@@ -177,21 +231,16 @@ class Encoding:
                 self.add_hard_constraint(constraint, f"Color {c} of rejecting node {n} cannot be an accepting color")
 
     def generate_color_zero_accepting_constraint(self):
+        """Apply only an explicit initial label; sample endpoint labels handle epsilon.
+
+        A nonempty positive word places no restriction on the initial state.
+        The optional argument also permits reproducing the old rule in experiments.
         """
-        Generate constraint: if positive samples exist, then color 0 must be an accepting state
-        
-        This constraint ensures that when there are positive samples, the initial state (color 0) 
-        can accept empty traces or serve as a valid accepting state.
-        """
-        # Check if positive samples exist
-        if self.positive_samples is not None and len(self.positive_samples) > 0:
-            # If positive samples exist, color 0 must be an accepting state
-            color_0_accepting_var = self.color_accepting(0)
-            constraint = color_0_accepting_var
-            self.add_hard_constraint(constraint, f"Color 0 must be accepting state when positive samples exist")
-            print(f"Added constraint: Color 0 must be accepting state (positive samples: {len(self.positive_samples)})")
-        else:
-            print("No positive samples provided, skipping color 0 accepting constraint")
+        if self.initial_acceptance is not None:
+            constraint = self.color_accepting(0)
+            if not self.initial_acceptance:
+                constraint = Not(constraint)
+            self.add_hard_constraint(constraint, "Explicit initial acceptance requirement")
 
     def generate_transition_clauses(self):
         """
@@ -635,6 +684,21 @@ class Encoding:
         """
         # Clear existing constraint list
         self.clauses = []
+        if self.encoding_mode in {"edge", "graph_path"}:
+            from EdgeEncoding import solve_edge_clauses
+            return solve_edge_clauses(self)
+        if self.encoding_mode == "graph":
+            from GraphEncoding import generate_graph_clauses
+            generate_graph_clauses(self)
+            result = self.solver.check()
+            print(f"3DRTA graph encoding: {len(self.clauses)} constraints, status {result}")
+            return result, self.solver.model() if result == sat else None
+        if self.encoding_mode == "prefix":
+            from PrefixEncoding import generate_prefix_clauses
+            generate_prefix_clauses(self)
+            result = self.solver.check()
+            print(f"Prefix encoding: {len(self.clauses)} constraints, status {result}")
+            return result, self.solver.model() if result == sat else None
         
         # 1. Generate and add OneHot color encoding constraints
         self.generate_onehot_color_clauses()
@@ -642,7 +706,7 @@ class Encoding:
         # 2. Generate and add accept/reject state constraints
         self.generate_accept_reject_clauses()
         
-        # 2.5. Generate color 0 accepting constraint (if positive samples exist)
+        # 2.5. Optional explicit initial label (never inferred from nonempty positives)
         self.generate_color_zero_accepting_constraint()
         
         # 3. Generate and add transition constraints
@@ -681,7 +745,12 @@ class Encoding:
         """
         self.solver.add(constraint)
         self.hard_constraints.append((constraint, description))
-        self.clauses.append(f"Hard constraint: {description}: {constraint}")
+        if getattr(self, "compact_constraint_log", False):
+            # Keep the exact AST in hard_constraints and the solver. Printing
+            # composed graph paths expands a shared DAG into a large text tree.
+            self.clauses.append(f"Hard constraint: {description}")
+        else:
+            self.clauses.append(f"Hard constraint: {description}: {constraint}")
     
     def add_soft_constraint(self, constraint, description="", weight=1):
         """

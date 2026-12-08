@@ -161,7 +161,8 @@ def load_samples_from_file(filepath):
     
     return positive_samples, negative_samples
 
-def create_simple_tdrta(positive_samples, negative_samples, save_files=False, output_dir=None):
+def create_simple_tdrta(positive_samples, negative_samples, save_files=False, output_dir=None,
+                        merge_mode="original", merge_order="forward", seed=0):
     """
     Create TDRTA using given samples
     
@@ -175,7 +176,7 @@ def create_simple_tdrta(positive_samples, negative_samples, save_files=False, ou
     A TDRTA instance
     """
     # Create TDRTA using build_min_3rta (allow debug output)
-    min_3rta, drta = build_min_3rta(positive_samples, negative_samples)
+    min_3rta, drta = build_min_3rta(positive_samples, negative_samples, merge_mode, merge_order, seed)
     
     # Generate unique filename based on sample count
     import datetime
@@ -279,242 +280,26 @@ def create_simple_tdrta(positive_samples, negative_samples, save_files=False, ou
     
     return drta
 
-def test_encoding(drta, positive_samples, negative_samples, save_files=False, output_dir=None):
-    """
-    Test SMT encoding of TDRTA
-    
-    Args:
-    drta: TDRTA instance to encode
-    positive_samples: List of positive samples
-    negative_samples: List of negative samples
-    save_files: Whether to save visualization files
-    output_dir: Output directory for saving files (if None, uses default)
-    """
-    #print("\nStarting Encoding functionality test...")
-    
-    # Time statistics variables
-    total_solver_time = 0
-    successful_sizes = None
-    
-    # Iterative search starting from minimum state count
-    sizes = 2
-    max_sizes = 100  # Set maximum state count limit to avoid infinite loop
-    
-    while sizes <= max_sizes:
-        #print(f"\nTrying to solve with {sizes} states...")
-        
-        # Create encoder instance (allow debug output)
-        encoding = Encoding(drta, sizes, positive_samples=positive_samples)
-        
-        # Record solver start time
-        solver_start_time = time.time()
-        
-        # Generate and solve constraints (allow debug output)
-        result, model = encoding.generate_clauses()
-        
-        # Output constraint count information (minimal)
-        #print(f"Hard constraint count: {len(encoding.hard_constraints)}")
-        #print(f"Soft constraint count: {len(encoding.soft_constraints)}")
-        #print(f"Total constraint count: {len(encoding.hard_constraints) + len(encoding.soft_constraints)}")
-        #print(f"Total variable count: {len(encoding.variables)}")
-        
-        # Record solver end time
-        solver_end_time = time.time()
-        solver_duration = solver_end_time - solver_start_time
-        total_solver_time += solver_duration
-        
-        #print(f"Solving time: {solver_duration:.3f} seconds")
-        
-        # Analyze results
-        if result == z3.sat:
-            #print(f"\n=== Solving successful! Found solution with {sizes} states:")
-            successful_sizes = sizes
-            
-            # Output complete model (only True values) - disabled
-            #print("\n=== Complete SMT Model (True values only) ===")
-            #print(f"Total variable count: {len(encoding.variables)}")
-            
-            # Count True values
-            true_count = 0
-            for var_name, var in encoding.variables.items():
-                if model[var] is not None and z3.is_true(model[var]):
-                    true_count += 1
-            
-            #print(f"True variable count: {true_count}")
-            #print("\nTrue variable assignments:")
-            #for var_name, var in sorted(encoding.variables.items()):
-            #    if model[var] is not None and z3.is_true(model[var]):
-            #        print(f"  {var_name} = True")
-            
-            # Output all variable values
-            #print("\n=== All variable values ===")
-            #print(f"Total variable count: {len(encoding.variables)}")
-            
-            # Group output by variable type
-            variable_groups = {
-                'node_color': [],      # Node color variables
-                'accepting': [],       # Accepting state variables
-                'trans': [],          # Transition variables
-                'trace': [],          # Trace variables
-                'other': []           # Other variables
-            }
-            
-            # Classify all variables
-            for var_name, var in encoding.variables.items():
-                var_value = model[var] if model[var] is not None else "undefined"
-                var_info = f"{var_name} = {var_value}"
-                
-                if var_name.startswith("node_") and "_color_" in var_name:
-                    variable_groups['node_color'].append(var_info)
-                elif var_name.startswith("accepting_"):
-                    variable_groups['accepting'].append(var_info)
-                elif var_name.startswith("trans_"):
-                    variable_groups['trans'].append(var_info)
-                elif var_name.startswith("trace_") or var_name.startswith("x_") or var_name.startswith("z_"):
-                    variable_groups['trace'].append(var_info)
-                else:
-                    variable_groups['other'].append(var_info)
-            
-            #print("\n3. Transition relation variables:")
-            true_transitions = []
-            false_transitions = []
-            for var_info in sorted(variable_groups['trans']):
-                if "= True" in var_info:
-                    true_transitions.append(var_info)
-                else:
-                    false_transitions.append(var_info)
-            
-            # Debug: Specifically output trans_0_[5, ∞) transitions from state 0 - disabled
-            #print("\nDebug: trans_1 transitions from state 0:")
-            #for var_info in sorted(variable_groups['trans']):
-            #    if "trans_5_" in var_info:
-            #        print(f"     {var_info}")
-            
-            #print("\n4. Trace-related variables:")
-            true_traces = []
-            false_traces = []
-            for var_info in sorted(variable_groups['trace']):
-                if "= True" in var_info:
-                    true_traces.append(var_info)
-                else:
-                    false_traces.append(var_info)
-            
-            #print(f"   Active trace variables ({len(true_traces)} count):")
-            #for var_info in true_traces:
-            #    print(f"     {var_info}")
-            
-            #print(f"   Inactive trace variables ({len(false_traces)} count):")
-            #for var_info in false_traces[:10]:  # Only show first 10
-            #    print(f"     {var_info}")
-            #if len(false_traces) > 10:
-            #    print(f"     ... {len(false_traces) - 10} more inactive trace variables")
-            
-            # Statistics summary - disabled
-            #print(f"\n=== Variable statistics summary ===")
-            #print(f"Transition relation variables: {len(variable_groups['trans'])} (active: {len(true_transitions)}, inactive: {len(false_transitions)})")
-            #print(f"Trace-related variables: {len(variable_groups['trace'])} (active: {len(true_traces)}, inactive: {len(false_traces)})")
-            
-            # Analyze node color assignments
-            for node_id in drta.nodes:
-                assigned_colors = []
-                for color in range(sizes):
-                    var_name = f"node_{node_id}_color_{color}"
-                    if var_name in encoding.variables:
-                        var = encoding.variables[var_name]
-                        if z3.is_true(model[var]):
-                            assigned_colors.append(color)
-            
-            # Analyze color accepting states and collect accepting colors
-            accepting_colors = []
-            for color in range(sizes):
-                var_name = f"accepting_{color}"
-                if var_name in encoding.variables:
-                    var = encoding.variables[var_name]
-                    is_accepting = z3.is_true(model[var])
-                    if is_accepting:
-                        accepting_colors.append(color)
-            
-            # Collect transition relations
-            transitions = []
-            for var_name, var in encoding.variables.items():
-                if var_name.startswith("trans_") and z3.is_true(model[var]):
-                    transitions.append(var_name)
-            
-            # Output all edges before optimization - disabled
-            #print("\n=== All Edges Before Optimization ===")
-            edge_count_raw = 0
-            raw_transitions_by_source = {}
-            
-            # Parse original transition relations
-            for trans in transitions:
-                parts = trans.split('_')
-                if len(parts) >= 5:
-                    symbol_id = parts[1]
-                    # Region may contain underscores, need special handling
-                    region_str = '_'.join(parts[2:-2])
-                    color_from = int(parts[-2])
-                    color_to = int(parts[-1])
-                    
-                    # Convert symbol ID to symbol name
-                    symbol_name = symbol_id
-                    if drta.alphabet is not None:
-                        for sym, sym_id in drta.alphabet.items():
-                            if str(sym_id) == str(symbol_id):
-                                symbol_name = sym
-                                break
-                    
-                    # Group by source state
-                    if color_from not in raw_transitions_by_source:
-                        raw_transitions_by_source[color_from] = []
-                    
-                    raw_transitions_by_source[color_from].append({
-                        'symbol': symbol_name,
-                        'region_str': region_str,
-                        'color_to': color_to,
-                        'trans': trans
-                    })
-            
-            # Output original transition relations - disabled
-            #for source_state in sorted(raw_transitions_by_source.keys()):
-            #    print(f"\nFrom state q{source_state}:")
-            #    
-            #    for trans_info in raw_transitions_by_source[source_state]:
-            #        edge_count_raw += 1
-            #        print(f"  Edge {edge_count_raw}: q{source_state} --{trans_info['symbol']}/{trans_info['region_str']}--> q{trans_info['color_to']}")
-            
-            #print(f"\nTotal edges before optimization: {edge_count_raw}")
-            #print("-" * 80)
-            
-            # Visualize raw transition relations before optimization (only if requested)
-            if save_files and output_dir:
-                raw_output_file = os.path.join(output_dir, "tdrta_raw_visualization")
-                visualize_raw_transitions(transitions, accepting_colors, drta.alphabet, raw_output_file, save_files=save_files)
-            
-            # Optimize transition relations
-            optimized_transitions = optimize_transitions_new(transitions)
-            
-            # Visualize optimized transition relations (only if requested)
-            if save_files and output_dir:
-                optimized_output_file = os.path.join(output_dir, "tdrta_optimized_visualization")
-                visualize_transitions_with_graphviz(optimized_transitions, accepting_colors, optimized_output_file, drta.alphabet, save_files=save_files)
-            
-            # Verify generated DRTA (only output if errors)
-            verify_drta_correctness(optimized_transitions, accepting_colors, positive_samples, negative_samples, drta.alphabet)
-            break # Exit loop after finding solution
-        else:
-            #print(f"\nSolving failed, cannot find solution satisfying constraints: {result}")
-            sizes += 1 # Increase state count and continue trying
-    else:
-        #print(f"\nTried maximum state count {max_sizes} times, still no solution found.")
-        pass
-    
-    # Return time statistics
-    return {
-        'total_solver_time': total_solver_time,
-        'successful_sizes': successful_sizes,
-        'max_sizes_tried': min(sizes, max_sizes)
-    }
-
+def test_encoding(drta, positive_samples, negative_samples, save_files=False, output_dir=None,
+                  node_color_mode="registered", timeout_ms=10000, certify_minimal=False, encoding_mode="auto"):
+    """Solve from one state upward and independently validate the exported DRTA."""
+    import json
+    from Synthesis import synthesize_drta
+    report, transitions = synthesize_drta(drta, positive_samples, negative_samples,
+                                        node_color_mode, timeout_ms, certify_minimal, encoding_mode=encoding_mode)
+    if save_files and output_dir:
+        visualize_transitions_with_graphviz(transitions, report["accepting_states"],
+                                           os.path.join(output_dir, "tdrta_optimized_visualization"),
+                                           drta.alphabet, save_files=True)
+    if output_dir:
+        os.makedirs(output_dir, exist_ok=True)
+        with open(os.path.join(output_dir, "synthesis_result.json"), "w", encoding="utf-8") as stream:
+            json.dump(report, stream, ensure_ascii=False, indent=2, allow_nan=False)
+    print(f"Merge mode: {report['merge_metadata']['mode']}; intermediate states: {len(drta.nodes)}")
+    print(f"Encoding mode: {report['encoding_mode']}")
+    print(f"Final states: {report['final_states']}; samples correct: {report['verification']['total_correct']}/{report['verification']['total_samples']}")
+    print(f"Original-sample minimum certified: {report['minimum_certified']}; source: {report['returned_from']}")
+    return report
 
 def verify_drta_correctness(optimized_transitions, accepting_colors, positive_samples, negative_samples, alphabet):
     """
@@ -1578,26 +1363,34 @@ def visualize_raw_transitions(transitions, accepting_colors, alphabet, output_fi
             pass  # Silently ignore errors
 
 if __name__ == "__main__":
-    # Process command line arguments
-    if len(sys.argv) < 2:
-        print("Usage: python test_encoding.py <traces_file> [--save-files]")
-        print("Example: python test_encoding.py traces_output/traces_20.py")
-        print("         python test_encoding.py traces_output/traces_20.py --save-files")
-        sys.exit(1)
-    
-    traces_file = sys.argv[1]
-    save_files = "--save-files" in sys.argv
-    
+    import argparse
+    parser = argparse.ArgumentParser(description="Synthesize and verify a sample-consistent DRTA")
+    parser.add_argument("traces_file")
+    parser.add_argument("--save-files", action="store_true")
+    parser.add_argument("--output", help="Result directory; JSON is saved even without graphs")
+    parser.add_argument("--merge-mode", choices=["original", "tapta", "strict", "compatible", "unknown"], default="original")
+    parser.add_argument("--merge-order", choices=["forward", "reverse", "random"], default="forward")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--color-mode", choices=["registered", "onehot"], default="registered")
+    parser.add_argument("--timeout-seconds", type=float, default=10)
+    parser.add_argument("--certify-minimal", action="store_true")
+    parser.add_argument("--encoding-mode", choices=["auto", "quotient", "prefix", "graph", "edge", "graph_path"], default="auto",
+                        help="auto uses prefix constraints for compatible/unknown; graph encodes atomic-region 3DRTA labels/edges; edge uses selective C edges; graph_path uses observed C/U graph paths")
+    args = parser.parse_args()
+    if args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be positive")
+    traces_file, save_files = args.traces_file, args.save_files
+
     # Record program start time
     program_start_time = time.time()
     
     # Determine output directory based on input filename
-    output_dir = None
-    if save_files:
+    output_dir = args.output
+    if save_files and output_dir is None:
         # Get base filename without extension (e.g., "4_5_5-5" from "4_5_5-5.py")
         base_name = os.path.splitext(os.path.basename(traces_file))[0]
         # Create output directory in traces_output
-        output_dir = os.path.join("traces_output", base_name)
+        output_dir = os.path.join("traces_output", base_name, args.merge_mode)
         # Create directory if it doesn't exist
         os.makedirs(output_dir, exist_ok=True)
     
@@ -1617,7 +1410,8 @@ if __name__ == "__main__":
     # Create simple TDRTA
     print("\n2. Creating TDRTA...")
     drta_start_time = time.time()
-    drta = create_simple_tdrta(positive_samples, negative_samples, save_files=save_files, output_dir=output_dir)
+    drta = create_simple_tdrta(positive_samples, negative_samples, save_files=save_files, output_dir=output_dir,
+                              merge_mode=args.merge_mode, merge_order=args.merge_order, seed=args.seed)
     drta_end_time = time.time()
     drta_creation_time = drta_end_time - drta_start_time
     print(f"TDRTA creation time: {drta_creation_time:.3f} seconds")
@@ -1625,7 +1419,9 @@ if __name__ == "__main__":
     # Test encoding functionality
     print("\n3. Starting SMT encoding and solving...")
     encoding_start_time = time.time()
-    time_stats = test_encoding(drta, positive_samples, negative_samples, save_files=save_files, output_dir=output_dir)
+    time_stats = test_encoding(drta, positive_samples, negative_samples, save_files=save_files, output_dir=output_dir,
+                               node_color_mode=args.color_mode, timeout_ms=int(args.timeout_seconds * 1000),
+                               certify_minimal=args.certify_minimal, encoding_mode=args.encoding_mode)
     encoding_end_time = time.time()
     encoding_total_time = encoding_end_time - encoding_start_time
     
